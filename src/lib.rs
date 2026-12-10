@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Component, Path, PathBuf},
@@ -31,6 +31,7 @@ pub const SHAPE_TYPES: [&str; 6] = [
 pub struct Workspace {
     root: PathBuf,
     index: Arc<OnceLock<Index>>,
+    yolo_names: Arc<OnceLock<Option<HashMap<u64, String>>>>,
     selected_files: bool,
     cached_inventory: bool,
 }
@@ -63,6 +64,7 @@ impl Workspace {
         Ok(Self {
             root: canonical,
             index: Arc::new(OnceLock::new()),
+            yolo_names: Arc::new(OnceLock::new()),
             selected_files: false,
             cached_inventory: false,
         })
@@ -163,6 +165,7 @@ impl Workspace {
         Ok(Self {
             root: root.to_path_buf(),
             index: Arc::new(OnceLock::from(Index { images, collisions })),
+            yolo_names: Arc::new(OnceLock::new()),
             selected_files: true,
             cached_inventory: false,
         })
@@ -234,8 +237,88 @@ impl Workspace {
         Ok(image.with_extension("json"))
     }
 
+    pub fn has_yolo_names(&self) -> bool {
+        self.yolo_names_map().is_some()
+    }
+
+    fn yolo_names_map(&self) -> Option<&HashMap<u64, String>> {
+        self.yolo_names
+            .get_or_init(|| formats::yolo_names_in(&self.root).ok().flatten())
+            .as_ref()
+    }
+
+    fn yolo_names_for(&self, image: &Path) -> Option<HashMap<u64, String>> {
+        if let Some(root_map) = self.yolo_names_map() {
+            return Some(root_map.clone());
+        }
+        let components: Vec<_> = image.components().collect();
+        if let Some(pos) = components
+            .iter()
+            .rposition(|c| matches!(c, Component::Normal(p) if p.eq_ignore_ascii_case("images")))
+        {
+            let mut anchor = PathBuf::new();
+            for c in &components[..pos] {
+                anchor.push(c);
+            }
+            if let Ok(Some(map)) = formats::yolo_names_in(&anchor) {
+                return Some(map);
+            }
+        }
+        image
+            .parent()
+            .and_then(|p| formats::yolo_names_in(p).ok().flatten())
+    }
+
+    fn yolo_txt_target(&self, image: &Path) -> Option<PathBuf> {
+        let components: Vec<_> = image.components().collect();
+        if let Some(pos) = components
+            .iter()
+            .rposition(|c| matches!(c, Component::Normal(p) if p.eq_ignore_ascii_case("images")))
+            && pos + 1 < components.len()
+        {
+            let mut anchor = PathBuf::new();
+            for c in &components[..pos] {
+                anchor.push(c);
+            }
+            let mut txt = anchor.join("labels");
+            for c in &components[pos + 1..] {
+                txt.push(c);
+            }
+            txt.set_extension("txt");
+            if let Ok(meta) = fs::symlink_metadata(&txt) {
+                if meta.is_file() && !meta.file_type().is_symlink() {
+                    return Some(txt);
+                }
+            } else if anchor.join("labels").is_dir() {
+                return Some(txt);
+            }
+        }
+        let sibling = image.with_extension("txt");
+        if let Ok(meta) = fs::symlink_metadata(&sibling) {
+            if meta.is_file() && !meta.file_type().is_symlink() {
+                return Some(sibling);
+            }
+        } else if self.yolo_names_map().is_some()
+            && !self.root.join("images").is_dir()
+            && !self.root.join("labels").is_dir()
+        {
+            return Some(sibling);
+        }
+        None
+    }
+
     pub fn stamp(&self, name: &str) -> Result<Stamp> {
-        annotation_stamp(&self.sidecar(&self.image_path(name)?)?)
+        let image = self.image_path(name)?;
+        let sidecar = self.sidecar(&image)?;
+        if let Some(stamp) = annotation_stamp(&sidecar)? {
+            return Ok(Some(stamp));
+        }
+        if let Some(txt) = self.yolo_txt_target(&image)
+            && let Some(stamp) = annotation_stamp(&txt)?
+        {
+            return Ok(Some(stamp));
+        }
+        Ok(None)
     }
 
     /// Read labels only when a sidecar's metadata differs from the cached stamp.
@@ -252,40 +335,64 @@ impl Workspace {
             "Image is not part of the workspace index"
         );
         let candidate = self.root.join(name).with_extension("json");
-        let Some(stamp) = annotation_stamp(&candidate)? else {
-            return Ok(IndexedAnnotationLabels::Missing);
-        };
-        if cached == Some(stamp)
-            && !self.selected_files
-            && !self.cached_inventory
-            && !index.collisions.contains(&sidecar_key(&candidate))
+        if let Some(stamp) = annotation_stamp(&candidate)? {
+            if cached == Some(stamp)
+                && !self.selected_files
+                && !self.cached_inventory
+                && !index.collisions.contains(&sidecar_key(&candidate))
+            {
+                return Ok(IndexedAnnotationLabels::Unchanged);
+            }
+            let sidecar = self.sidecar_path(name)?;
+            let observed = if sidecar == candidate {
+                Some(stamp)
+            } else {
+                annotation_stamp(&sidecar)?
+            };
+            if observed.is_some() && observed == cached {
+                return Ok(IndexedAnnotationLabels::Unchanged);
+            }
+            return match read_annotation(&sidecar)? {
+                (Some(bytes), Some(stamp)) => Ok(IndexedAnnotationLabels::Read {
+                    stamp,
+                    labels: labels_from_json(&bytes)?,
+                }),
+                _ => Ok(IndexedAnnotationLabels::Missing),
+            };
+        }
+        let image = self.image_path(name)?;
+        if let Some(txt) = self.yolo_txt_target(&image)
+            && let Some(stamp) = annotation_stamp(&txt)?
         {
-            return Ok(IndexedAnnotationLabels::Unchanged);
+            if cached == Some(stamp) {
+                return Ok(IndexedAnnotationLabels::Unchanged);
+            }
+            if let (Some(bytes), Some(stamp)) = read_annotation(&txt)? {
+                let text = String::from_utf8(bytes).context("YOLO label file is not UTF-8")?;
+                let names = self.yolo_names_for(&image);
+                return Ok(IndexedAnnotationLabels::Read {
+                    stamp,
+                    labels: formats::yolo_labels_from_text(&text, names.as_ref())?,
+                });
+            }
         }
-        let sidecar = self.sidecar_path(name)?;
-        let observed = if sidecar == candidate {
-            Some(stamp)
-        } else {
-            annotation_stamp(&sidecar)?
-        };
-        if observed.is_some() && observed == cached {
-            return Ok(IndexedAnnotationLabels::Unchanged);
-        }
-        match read_annotation(&sidecar)? {
-            (Some(bytes), Some(stamp)) => Ok(IndexedAnnotationLabels::Read {
-                stamp,
-                labels: labels_from_json(&bytes)?,
-            }),
-            _ => Ok(IndexedAnnotationLabels::Missing),
-        }
+        Ok(IndexedAnnotationLabels::Missing)
     }
 
     pub fn annotation_labels(&self, name: &str) -> Result<Vec<String>> {
-        let sidecar = self.sidecar_path(name)?;
-        let Some(bytes) = read_annotation(&sidecar)?.0 else {
-            return Ok(Vec::new());
-        };
-        labels_from_json(&bytes)
+        let image = self.image_path(name)?;
+        let sidecar = self.sidecar(&image)?;
+        if let Some(bytes) = read_annotation(&sidecar)?.0 {
+            return labels_from_json(&bytes);
+        }
+        if let Some(txt) = self.yolo_txt_target(&image)
+            && let Some(bytes) = read_annotation(&txt)?.0
+        {
+            let text = String::from_utf8(bytes).context("YOLO label file is not UTF-8")?;
+            let names = self.yolo_names_for(&image);
+            return formats::yolo_labels_from_text(&text, names.as_ref());
+        }
+        Ok(Vec::new())
     }
 
     pub fn sidecar_path(&self, name: &str) -> Result<PathBuf> {
@@ -297,13 +404,19 @@ impl Workspace {
     }
 
     pub fn archive_annotation(&self, name: &str) -> Result<Option<PathBuf>> {
-        let sidecar = self.sidecar_path(name)?;
+        let image = self.image_path(name)?;
+        let sidecar = self.sidecar(&image)?;
         let _lock = lock_sidecar(&sidecar)?;
         self.image_path(name)?;
-        if annotation_stamp(&sidecar)?.is_none() {
-            return Ok(None);
+        if annotation_stamp(&sidecar)?.is_some() {
+            return Ok(Some(file_ops::archive_files(&[&sidecar])?.keep()));
         }
-        Ok(Some(file_ops::archive_files(&[&sidecar])?.keep()))
+        if let Some(txt) = self.yolo_txt_target(&image)
+            && annotation_stamp(&txt)?.is_some()
+        {
+            return Ok(Some(file_ops::archive_files(&[&txt])?.keep()));
+        }
+        Ok(None)
     }
 
     pub fn image_path(&self, name: &str) -> Result<PathBuf> {
@@ -350,44 +463,113 @@ impl Workspace {
         let size = image_size(&image)?;
         let sidecar = self.sidecar(&image)?;
         let (bytes, stamp) = read_annotation(&sidecar)?;
-        let revision = revision_of(bytes.as_deref());
-        let doc = match bytes {
-            Some(bytes) => {
-                let doc: Value = serde_json::from_slice(&bytes).context("Invalid Labelme JSON")?;
-                shapes(&doc)?;
-                ensure!(
-                    doc.get("imagePath")
-                        .and_then(Value::as_str)
-                        .is_none_or(|p| p.rsplit(['/', '\\']).next().is_some_and(|base| image
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.eq_ignore_ascii_case(base)))),
-                    "Sidecar belongs to another image"
-                );
-                doc
+        if let Some(bytes) = bytes {
+            let revision = revision_of(Some(&bytes));
+            let doc: Value = serde_json::from_slice(&bytes).context("Invalid Labelme JSON")?;
+            shapes(&doc)?;
+            ensure!(
+                doc.get("imagePath")
+                    .and_then(Value::as_str)
+                    .is_none_or(|p| p.rsplit(['/', '\\']).next().is_some_and(|base| image
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(base)))),
+                "Sidecar belongs to another image"
+            );
+            return Ok(Snapshot {
+                doc,
+                revision,
+                size,
+                stamp,
+            });
+        }
+        if let Some(txt) = self.yolo_txt_target(&image) {
+            let (txt_bytes, txt_stamp) = read_annotation(&txt)?;
+            if let Some(txt_bytes) = txt_bytes {
+                let revision = revision_of(Some(&txt_bytes));
+                let text = String::from_utf8(txt_bytes).context("YOLO label file is not UTF-8")?;
+                let img_name = image.file_name().and_then(|n| n.to_str());
+                let names = self.yolo_names_for(&image);
+                let doc =
+                    formats::yolo_doc_from_text(&text, names.as_ref(), size, img_name)
+                        .with_context(|| format!("YOLO labels for {name}"))?;
+                return Ok(Snapshot {
+                    doc,
+                    revision,
+                    size,
+                    stamp: txt_stamp,
+                });
             }
-            None => json!({
-                "version": "5.0.1", "flags": {}, "shapes": [], "imagePath": image.file_name().and_then(|n| n.to_str()),
-                "imageData": null, "imageWidth": size[0], "imageHeight": size[1]
-            }),
-        };
+        }
+        let doc = json!({
+            "version": "5.0.1", "flags": {}, "shapes": [], "imagePath": image.file_name().and_then(|n| n.to_str()),
+            "imageData": null, "imageWidth": size[0], "imageHeight": size[1]
+        });
         Ok(Snapshot {
             doc,
-            revision,
+            revision: revision_of(None),
             size,
-            stamp,
+            stamp: None,
         })
     }
 
     pub fn save(&self, name: &str, expected: &str, doc: &Value) -> Result<String> {
         let image = self.image_path(name)?;
+        let size = image_size(&image)?;
         let sidecar = self.sidecar(&image)?;
         shapes(doc)?;
         let image_folder = image.parent().context("Missing image folder")?;
         let lock_dir = checked_dir(image_folder, PRIVATE)?;
         let _lock = lock_sidecar(&sidecar)?;
         self.image_path(name)?;
-        let (old, _) = read_annotation(&sidecar)?;
+        let (old_json, _) = read_annotation(&sidecar)?;
+        if old_json.is_none()
+            && let Some(txt_path) = self.yolo_txt_target(&image)
+        {
+            let (old_txt, _) = read_annotation(&txt_path)?;
+            ensure!(
+                revision_of(old_txt.as_deref()) == expected,
+                "Annotation changed on disk. Reload and retry."
+            );
+            let mut names_by_id = self.yolo_names_for(&image).unwrap_or_default();
+            let mut name_to_id: HashMap<String, u64> = names_by_id
+                .iter()
+                .map(|(&id, label)| (label.clone(), id))
+                .collect();
+            let bytes =
+                formats::serialize_doc_to_yolo(doc, size, &mut name_to_id, &mut names_by_id)?;
+            ensure!(
+                bytes.len() as u64 <= MAX_JSON,
+                "Annotation exceeds the size limit"
+            );
+            if old_txt.as_deref() == Some(&bytes) {
+                return Ok(revision_of(Some(&bytes)));
+            }
+            if let Some(old) = old_txt {
+                let private = if self.selected_files {
+                    lock_dir
+                } else {
+                    checked_dir(&self.root, PRIVATE)?
+                };
+                let history = checked_dir(&private, "history")?;
+                let prefix = format!("{}-", digest(txt_path.to_string_lossy().as_bytes()));
+                let mut backup = tempfile::Builder::new()
+                    .prefix(&prefix[..13])
+                    .suffix(".txt")
+                    .tempfile_in(history)?;
+                backup.write_all(&old)?;
+                backup.as_file().sync_all()?;
+                backup.keep()?;
+            }
+            let txt_parent = txt_path.parent().context("Missing YOLO label directory")?;
+            fs::create_dir_all(txt_parent)?;
+            let mut temporary = tempfile::NamedTempFile::new_in(txt_parent)?;
+            temporary.write_all(&bytes)?;
+            temporary.as_file().sync_all()?;
+            temporary.persist(&txt_path)?;
+            return Ok(revision_of(Some(&bytes)));
+        }
+        let old = old_json;
         ensure!(
             revision_of(old.as_deref()) == expected,
             "Annotation changed on disk. Reload and retry."

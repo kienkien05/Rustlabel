@@ -161,13 +161,20 @@ impl ClassCache {
         labels: &mut BTreeSet<String>,
     ) -> anyhow::Result<()> {
         let cached = self.entries.get(image);
-        let stamp = cached.and_then(|entry| {
-            entry
-                .stamp
-                .0
-                .system_time()
-                .map(|modified| (modified, entry.stamp.1))
+        let stale_fallback = cached.is_some_and(|entry| {
+            workspace.has_yolo_names() && entry.labels.iter().any(|l| l.starts_with("class_"))
         });
+        let stamp = if stale_fallback {
+            None
+        } else {
+            cached.and_then(|entry| {
+                entry
+                    .stamp
+                    .0
+                    .system_time()
+                    .map(|modified| (modified, entry.stamp.1))
+            })
+        };
         match workspace.indexed_annotation_labels(image, stamp) {
             Ok(IndexedAnnotationLabels::Unchanged) => {
                 if let Some(entry) = cached {

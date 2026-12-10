@@ -140,3 +140,47 @@ fn unsupported_or_escaping_coco_input_never_publishes_partial_output() {
     assert!(import_coco(&manifest, &source, &parent).is_err());
     assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
 }
+
+#[test]
+fn open_folder_reads_and_saves_yolo_txt_directly_in_split_and_flat_layouts() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Standard YOLOv8 images/ + labels/ layout opened both at root and at images/train
+    let ds = tmp.path().join("yolo_ds");
+    image(&ds, "images/train/sample.png");
+    fs::create_dir_all(ds.join("labels/train")).unwrap();
+    fs::write(ds.join("data.yaml"), "names:\n  - sign\n  - car\n").unwrap();
+    fs::write(ds.join("labels/train/sample.txt"), "1 0.5 0.5 0.5 0.5\n").unwrap();
+
+    for (open_root, rel_name) in [
+        (ds.as_path(), "images/train/sample.png"),
+        (ds.join("images/train").as_path(), "sample.png"),
+    ] {
+        let ws = Workspace::open(open_root).unwrap();
+        let snap = ws.inspect(rel_name).unwrap();
+        assert_eq!(snap.doc["shapes"][0]["label"], "car");
+        assert_eq!(snap.doc["shapes"][0]["points"], json!([[25., 20.], [75., 60.]]));
+        assert_eq!(ws.annotation_labels(rel_name).unwrap(), ["car"]);
+    }
+
+    // Editing and saving writes directly back to labels/train/sample.txt (no .json created)
+    let ws = Workspace::open(&ds).unwrap();
+    let mut snap = ws.inspect("images/train/sample.png").unwrap();
+    snap.doc["shapes"][0]["label"] = json!("sign");
+    let _rev = ws
+        .save("images/train/sample.png", &snap.revision, &snap.doc)
+        .unwrap();
+    assert!(!ds.join("images/train/sample.json").exists());
+    let updated = fs::read_to_string(ds.join("labels/train/sample.txt")).unwrap();
+    assert!(updated.starts_with("0 "), "expected class 0, got: {updated}");
+
+    // 2. Flat folder with sibling .txt and classes.txt
+    let flat = tmp.path().join("flat_ds");
+    image(&flat, "item.png");
+    fs::write(flat.join("classes.txt"), "alpha\nbeta\n").unwrap();
+    fs::write(flat.join("item.txt"), "0 0.5 0.5 0.2 0.25\n").unwrap();
+    let flat_ws = Workspace::open(&flat).unwrap();
+    let flat_snap = flat_ws.inspect("item.png").unwrap();
+    assert_eq!(flat_snap.doc["shapes"][0]["label"], "alpha");
+    assert_eq!(flat_ws.annotation_labels("item.png").unwrap(), ["alpha"]);
+}

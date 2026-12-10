@@ -30,3 +30,8 @@ required-features = ["desktop"]
 [[bin]]
 name = "rustlabel-mcp"
 path = "src/bin/mcp.rs"
+
+[[bin]]
+name = "restaurant-browser-v2"
+path = "src/bin/restaurant_browser.rs"
+required-features = ["desktop"]

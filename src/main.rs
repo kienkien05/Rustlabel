@@ -351,12 +351,23 @@ fn open_workspace(
             .clone()
             .with_cached_inventory(cache.images.clone(), selected_files)
     {
+        let mut classes = cache.classes;
+        let known = if selected_files {
+            BTreeSet::new()
+        } else {
+            workspace_classes(&restored)
+        };
+        let was_empty = (classes.is_empty() || classes.iter().any(|c| c.starts_with("class_"))) && !known.is_empty();
+        if was_empty {
+            classes.retain(|c| !c.starts_with("class_"));
+        }
+        classes.extend(known);
         return Ok(OpenedWorkspace {
             workspace: restored,
             images: cache.images,
-            classes: cache.classes,
+            classes,
             cached_skipped: Some(cache.skipped),
-            cached_next_image: cache.next_image,
+            cached_next_image: if was_empty { Some(0) } else { cache.next_image },
             initial_frame: None,
             resume_canvas: false,
         });
@@ -589,25 +600,34 @@ struct LabelDraft {
 }
 
 fn workspace_classes(workspace: &Workspace) -> BTreeSet<String> {
-    let Ok(file) = File::open(workspace.root().join("labels.txt")) else {
-        return BTreeSet::new();
-    };
-    let mut classes = String::new();
-    if file
-        .take(256 * 1024 + 1)
-        .read_to_string(&mut classes)
-        .is_err()
-        || classes.len() > 256 * 1024
-    {
-        return BTreeSet::new();
+    let mut out = BTreeSet::new();
+    if let Ok(file) = File::open(workspace.root().join("labels.txt")) {
+        let mut classes = String::new();
+        if file
+            .take(256 * 1024 + 1)
+            .read_to_string(&mut classes)
+            .is_ok()
+            && classes.len() <= 256 * 1024
+        {
+            out.extend(
+                classes
+                    .trim_start_matches('\u{feff}')
+                    .lines()
+                    .map(str::trim)
+                    .filter(|label| !label.is_empty() && *label != "__ignore__")
+                    .map(str::to_owned),
+            );
+        }
     }
-    classes
-        .trim_start_matches('\u{feff}')
-        .lines()
-        .map(str::trim)
-        .filter(|label| !label.is_empty() && *label != "__ignore__")
-        .map(str::to_owned)
-        .collect()
+    if let Ok(Some(names)) = formats::yolo_names_in(workspace.root()) {
+        for label in names.into_values() {
+            let trimmed = label.trim();
+            if !trimmed.is_empty() && trimmed != "__ignore__" {
+                out.insert(trimmed.to_owned());
+            }
+        }
+    }
+    out
 }
 
 fn remember_classes(classes: &mut ClassColors, doc: &Value) -> bool {
@@ -1968,6 +1988,11 @@ impl App {
                         || button.secondary_clicked()
                         || action.as_ref().is_some_and(|(row, _)| *row == index)
                     {
+                        ui.ctx().memory_mut(|m| {
+                            if let Some(id) = m.focused() {
+                                m.surrender_focus(id);
+                            }
+                        });
                         frame.selected = Some(index);
                         self.click_cycle = ClickCycle::default();
                         self.label = label.into();
@@ -2212,6 +2237,17 @@ impl App {
             && !self.discard
             && self.scan.is_none()
             && self.format_job.is_none();
+        if interactive
+            && (response.clicked()
+                || response.drag_started()
+                || response.secondary_clicked())
+        {
+            ui.ctx().memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
         if interactive && self.annotation_drag.is_none() && response.hovered() {
             let factor = ui.input(|i| {
                 // Fit cancels the remainder of a smoothed wheel gesture.
@@ -2521,6 +2557,21 @@ impl App {
                                 && (start.y - drawn_end.y).abs() >= 3.))
                     {
                         self.queue_label(kind, vec![a, b]);
+                    } else if self.mode == Mode::Box && click.is_none() {
+                        let mut hits = hit_order(items, drawn_end, to_screen);
+                        hits.retain(|&idx| visible(idx));
+                        let picked = self.click_cycle.choose(drawn_end, hits);
+                        let picked_label = picked
+                            .and_then(|i| items.get(i))
+                            .and_then(|item| item["label"].as_str())
+                            .map(str::to_owned);
+                        if frame.selected != picked {
+                            frame.selected = picked;
+                            if let Some(label) = picked_label {
+                                self.label = label;
+                            }
+                            ui.ctx().request_repaint();
+                        }
                     }
                 }
             }
@@ -2645,10 +2696,12 @@ impl eframe::App for App {
         self.navigation_shortcut(ctx);
         self.relabel_shortcut(ctx);
         self.tool_shortcut(ctx);
-        if !ctx.wants_keyboard_input()
+        if !ctx.memory(|m| m.has_focus(egui::Id::new(file_panel::FILTER_ID)))
+            && !self.files_have_focus(ctx)
             && !self.discard
             && self.label_draft.is_none()
             && self.file_dialog.is_none()
+            && self.copy_annotations_picker.is_none()
             && self.format_job.is_none()
         {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -3188,6 +3241,110 @@ mod label_picker_tests {
         assert_eq!(deleted.doc["shapes"], json!([saved.doc["shapes"][0].clone()]));
         app.undo();
         assert_eq!(disk.inspect("test.png").unwrap().doc, saved.doc);
+    }
+
+    #[test]
+    fn clicking_canvas_rectangle_moves_focus_from_files_so_delete_key_removes_shape() {
+        let (mut app, dir) = editor_on_disk();
+        app.images = vec!["test.png".into()];
+        app.filter();
+        assert!(app.queue_label("rectangle", vec![[10., 10.], [390., 290.]]));
+        assert!(app.confirm_label("car"));
+        app.select_tool(Mode::Box);
+        app.frame.as_mut().unwrap().selected = None;
+
+        let ctx = egui::Context::default();
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 600.)));
+        let run_pass = |app: &mut App, events: Vec<egui::Event>, time: f64| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect,
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.file_shortcuts(ctx);
+                    if !ctx.wants_keyboard_input()
+                        && app.annotation_drag.is_none()
+                        && ctx.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace))
+                    {
+                        app.delete_selected();
+                    }
+                    egui::SidePanel::left("files").show(ctx, |ui| app.files_ui(ui));
+                    egui::CentralPanel::default().show(ctx, |ui| app.canvas(ui));
+                },
+            )
+        };
+
+        // 1. Focus the Files panel first.
+        let mut out = run_pass(&mut app, Vec::new(), 1.0);
+        let file_pos = out
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == "test.png" => {
+                    Some(t.pos + t.galley.size() / 2.)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let click_at = |app: &mut App, pos: Pos2, t0: f64| {
+            let _ = run_pass(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                t0,
+            );
+            run_pass(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                t0 + 0.05,
+            )
+        };
+        out = click_at(&mut app, file_pos, 1.5);
+        assert!(app.files_have_focus(&ctx));
+
+        // 2. Click inside the rectangle on canvas -> selects shape and steals focus from Files.
+        let canvas_center = out
+            .shapes
+            .iter()
+            .find_map(|c| matches!(&c.shape, egui::Shape::Mesh(_)).then(|| c.clip_rect.center()))
+            .unwrap_or(pos2(550., 300.));
+        let _ = click_at(&mut app, canvas_center, 2.0);
+        assert!(!app.files_have_focus(&ctx));
+        assert!(app.frame.as_ref().unwrap().selected.is_some());
+
+        // 3. Press Delete -> removes shape rather than opening file delete dialog.
+        let _ = run_pass(
+            &mut app,
+            vec![egui::Event::Key {
+                key: Key::Delete,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            3.0,
+        );
+        assert!(app.file_dialog.is_none());
+        let disk = Workspace::open(dir.path()).unwrap().inspect("test.png").unwrap();
+        assert_eq!(disk.doc["shapes"], json!([]));
     }
 
     #[test]

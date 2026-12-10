@@ -238,7 +238,7 @@ enum YoloNames {
     Indexed(HashMap<u64, String>),
 }
 
-fn yolo_names(root: &Path) -> Result<Option<HashMap<u64, String>>> {
+fn read_yolo_names_file(root: &Path) -> Result<Option<HashMap<u64, String>>> {
     for name in ["data.yaml", "data.yml", "dataset.yaml", "dataset.yml"] {
         let path = root.join(name);
         if path.is_file() {
@@ -266,6 +266,7 @@ fn yolo_names(root: &Path) -> Result<Option<HashMap<u64, String>>> {
                 .lines()
                 .map(str::trim)
                 .enumerate()
+                .filter(|(_, n)| !n.is_empty())
                 .map(|(i, n)| (i as u64, n.to_owned()))
                 .collect();
             check_names(&names)?;
@@ -273,6 +274,35 @@ fn yolo_names(root: &Path) -> Result<Option<HashMap<u64, String>>> {
         }
     }
     Ok(None)
+}
+
+pub fn yolo_names_in(root: &Path) -> Result<Option<HashMap<u64, String>>> {
+    if let Some(names) = read_yolo_names_file(root)? {
+        return Ok(Some(names));
+    }
+    // Also check up to 2 ancestor dirs when opening a split or images/ subfolder directly.
+    let mut cur = root;
+    for _ in 0..2 {
+        let is_split_or_images = cur
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| matches!(n.to_ascii_lowercase().as_str(), "images" | "train" | "val" | "valid" | "test"));
+        if !is_split_or_images {
+            break;
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Some(names) = read_yolo_names_file(parent)? {
+            return Ok(Some(names));
+        }
+        cur = parent;
+    }
+    Ok(None)
+}
+
+fn yolo_names(root: &Path) -> Result<Option<HashMap<u64, String>>> {
+    read_yolo_names_file(root)
 }
 
 fn yolo_paths(name: &str) -> Option<(String, PathBuf)> {
@@ -316,15 +346,16 @@ fn yolo_rows(
                     .map(str::parse::<f64>)
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 ensure!(
-                    coords.iter().all(|v| (0. ..=1.).contains(v)),
+                    coords.iter().all(|v| (-1e-5..=1.00001).contains(v)),
                     "YOLO coordinates must be normalized"
                 );
+                let coords: Vec<f64> = coords.into_iter().map(|v| v.clamp(0.0, 1.0)).collect();
                 match coords.as_slice() {
                     [x, y, bw, bh] => {
                         ensure!(*bw > 0. && *bh > 0., "YOLO box size must be positive");
                         let edges = [x - bw * 0.5, y - bh * 0.5, x + bw * 0.5, y + bh * 0.5];
                         ensure!(
-                            edges.iter().all(|v| (-1e-6..=1.000001).contains(v)),
+                            edges.iter().all(|v| (-1e-5..=1.00001).contains(v)),
                             "YOLO box extends outside the image"
                         );
                         shape(
@@ -349,6 +380,106 @@ fn yolo_rows(
             .with_context(|| format!("YOLO label line {}", index + 1))
         })
         .collect()
+}
+
+pub(crate) fn yolo_labels_from_text(
+    text: &str,
+    names: Option<&HashMap<u64, String>>,
+) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for (index, line) in text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+    {
+        let id = line
+            .split_whitespace()
+            .next()
+            .context("Missing YOLO class ID")?
+            .parse::<u64>()
+            .with_context(|| format!("YOLO label line {}", index + 1))?;
+        let label = match names {
+            Some(map) => map
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| format!("class_{id}")),
+            None => format!("class_{id}"),
+        };
+        out.push(label);
+    }
+    Ok(out)
+}
+
+pub(crate) fn yolo_doc_from_text(
+    text: &str,
+    names: Option<&HashMap<u64, String>>,
+    size: [u32; 2],
+    image_file_name: Option<&str>,
+) -> Result<Value> {
+    let items = yolo_rows(text, names, size)?;
+    Ok(json!({
+        "version": "5.0.1",
+        "flags": {},
+        "shapes": items,
+        "imagePath": image_file_name,
+        "imageData": null,
+        "imageWidth": size[0],
+        "imageHeight": size[1],
+    }))
+}
+
+pub(crate) fn serialize_doc_to_yolo(
+    doc: &Value,
+    size: [u32; 2],
+    name_to_id: &mut HashMap<String, u64>,
+    names_by_id: &mut HashMap<u64, String>,
+) -> Result<Vec<u8>> {
+    let (w, h) = (f64::from(size[0]), f64::from(size[1]));
+    let mut rows = Vec::new();
+    for item in shapes(doc)? {
+        let (points, bbox, _area, polygon) = export_geometry(item, size)?;
+        let label = item["label"].as_str().context("Missing annotation label")?.trim();
+        let category = if let Some(&id) = name_to_id.get(label) {
+            id
+        } else if let Some(parsed) = label.strip_prefix("class_").and_then(|s| s.parse::<u64>().ok())
+            && !names_by_id.contains_key(&parsed)
+        {
+            name_to_id.insert(label.to_owned(), parsed);
+            names_by_id.insert(parsed, label.to_owned());
+            parsed
+        } else {
+            let next = names_by_id.keys().copied().max().map_or(0, |m| m + 1);
+            name_to_id.insert(label.to_owned(), next);
+            names_by_id.insert(next, label.to_owned());
+            next
+        };
+        if !polygon {
+            let [x, y, bw, bh] = bbox;
+            rows.push(format!(
+                "{category} {:.6} {:.6} {:.6} {:.6}",
+                ((x + bw * 0.5) / w).clamp(0., 1.),
+                ((y + bh * 0.5) / h).clamp(0., 1.),
+                (bw / w).clamp(0., 1.),
+                (bh / h).clamp(0., 1.)
+            ));
+        } else {
+            let mut row = category.to_string();
+            for [px, py] in points {
+                row.push_str(&format!(" {:.6} {:.6}", (px / w).clamp(0., 1.), (py / h).clamp(0., 1.)));
+            }
+            rows.push(row);
+        }
+    }
+    let mut out = if rows.is_empty() {
+        String::new()
+    } else {
+        let mut joined = rows.join("\n");
+        joined.push('\n');
+        joined
+    };
+    let _ = &mut out;
+    Ok(out.into_bytes())
 }
 
 pub fn import_yolo(dataset: &Path, parent: &Path) -> Result<PathBuf> {
