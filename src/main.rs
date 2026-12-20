@@ -294,6 +294,7 @@ struct DecodedFrame {
 struct AnnotationClipboard {
     shapes: Vec<Value>,
     source_size: [u32; 2],
+    source_name: String,
 }
 
 fn decode_frame(workspace: &Workspace, name: &str) -> anyhow::Result<DecodedFrame> {
@@ -1759,18 +1760,38 @@ impl App {
         {
             return;
         }
+        let delete_shortcut = ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::COMMAND, Key::D)
+                || input.consume_key(egui::Modifiers::CTRL, Key::D)
+        });
+        if delete_shortcut {
+            self.delete_selected();
+            return;
+        }
         let copy = ctx.input_mut(|input| {
             input.consume_key(egui::Modifiers::COMMAND, Key::C)
                 || input.consume_key(egui::Modifiers::CTRL, Key::C)
         });
         if copy {
-            let selected = self
-                .frame
-                .as_ref()
-                .and_then(|frame| frame.selected)
-                .into_iter()
-                .collect();
-            self.copy_annotations_picker = Some(selected);
+            if let Some(frame) = &self.frame
+                && let Ok(items) = shapes(&frame.snapshot.doc)
+            {
+                if let Some(idx) = frame.selected
+                    && let Some(shape) = items.get(idx).cloned()
+                {
+                    self.annotation_clipboard = Some(AnnotationClipboard {
+                        shapes: vec![shape],
+                        source_size: frame.snapshot.size,
+                        source_name: frame.name.clone(),
+                    });
+                    self.status = self
+                        .language
+                        .text("Copied 1 annotation.", "Đã chép 1 vùng nhãn.")
+                        .into();
+                } else if !items.is_empty() {
+                    self.copy_annotations_picker = Some(BTreeSet::new());
+                }
+            }
             return;
         }
         let paste = ctx.input_mut(|input| {
@@ -1846,6 +1867,7 @@ impl App {
                     .filter_map(|index| items.get(index).cloned())
                     .collect(),
                 source_size: frame.snapshot.size,
+                source_name: frame.name.clone(),
             });
             let count = self.annotation_clipboard.as_ref().map_or(0, |clip| clip.shapes.len());
             self.status = lang.text(
@@ -1872,6 +1894,8 @@ impl App {
         if source_width == 0 || source_height == 0 || target_width == 0 || target_height == 0 {
             return;
         }
+        let same_image = clipboard.source_name == frame.name;
+        let offset = if same_image { 14.0 } else { 0.0 };
         let scale_x = target_width as f64 / source_width as f64;
         let scale_y = target_height as f64 / source_height as f64;
         let pasted_count = clipboard.shapes.len();
@@ -1889,7 +1913,7 @@ impl App {
                     (1, scale_y, target_height as f64),
                 ] {
                     if let Some(value) = coordinates.get(coordinate).and_then(Value::as_f64) {
-                        coordinates[coordinate] = Value::from((value * scale).clamp(0., maximum));
+                        coordinates[coordinate] = Value::from((value * scale + offset).clamp(0., maximum));
                     }
                 }
             }
@@ -2974,6 +2998,10 @@ impl eframe::App for App {
                     }
                     if ui
                         .add_enabled(selected, egui::Button::new(lang.text("Delete", "Xóa")))
+                        .on_hover_text(lang.text(
+                            "Delete selected region (Delete / Ctrl+D)",
+                            "Xóa vùng đang chọn (Delete / Ctrl+D)",
+                        ))
                         .clicked()
                     {
                         self.delete_selected();
@@ -3662,6 +3690,41 @@ mod label_picker_tests {
             disk.inspect("test.png").unwrap().doc["shapes"][1]["label"],
             "new"
         );
+    }
+
+    #[test]
+    fn paste_same_image_offsets_and_next_image_preserves_coords() {
+        let (mut app, dir) = editor_on_disk();
+        let second = dir.path().join("test2.png");
+        image::RgbImage::new(400, 300).save(&second).unwrap();
+        let ctx = egui::Context::default();
+        app.images = vec!["test.png".to_owned(), "test2.png".to_owned()];
+        app.filtered = vec![0, 1];
+
+        assert!(app.queue_label("rectangle", vec![[10., 10.], [100., 100.]]));
+        assert!(app.confirm_label("car"));
+        let frame = app.frame.as_ref().unwrap();
+        let shape = shapes(&frame.snapshot.doc).unwrap()[0].clone();
+        app.annotation_clipboard = Some(AnnotationClipboard {
+            shapes: vec![shape],
+            source_size: frame.snapshot.size,
+            source_name: frame.name.clone(),
+        });
+
+        // Paste on same image -> +14 px offset
+        app.paste_annotations();
+        let disk = app.workspace.clone().unwrap();
+        let saved1 = disk.inspect("test.png").unwrap().doc;
+        assert_eq!(saved1["shapes"].as_array().unwrap().len(), 2);
+        assert_eq!(saved1["shapes"][1]["points"], json!([[24., 24.], [114., 114.]]));
+
+        // Navigate to next image and Ctrl+V -> exact coords
+        app.navigate(&ctx, true);
+        assert_eq!(app.frame.as_ref().unwrap().name, "test2.png");
+        app.paste_annotations();
+        let saved2 = disk.inspect("test2.png").unwrap().doc;
+        assert_eq!(saved2["shapes"].as_array().unwrap().len(), 1);
+        assert_eq!(saved2["shapes"][0]["points"], json!([[10., 10.], [100., 100.]]));
     }
 
     #[test]
